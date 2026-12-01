@@ -1,3 +1,11 @@
 scripts/test.py
 __pycache__/
 *.pyc
+*.pth
+hunt_logs/
+calibration/
+qa/
+# Datasets and run logs stay out of git (hundreds of MB of PNGs)
+data/
+data_v1/
+runs/
