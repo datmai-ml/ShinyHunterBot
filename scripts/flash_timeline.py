@@ -1,4 +1,4 @@
-"""Record what the screen does during one encounter, to calibrate --start-delay per location.
+"""Record what the screen does during one encounter, to calibrate --capture-delay per location.
 
 Walks until the first encounter flash, then records every frame for a few seconds
 (timestamp + brightness), flees, and prints the flash pattern:

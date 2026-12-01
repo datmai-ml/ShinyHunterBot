@@ -1,0 +1,9 @@
+# Windows only (pydirectinput sends DirectInput key presses; the Esc stop key uses the Win32 API).
+# Install PyTorch for your GPU first (CUDA, ROCm or CPU): https://pytorch.org/get-started/locally/
+torch>=2.1
+torchvision>=0.16
+opencv-python>=4.8
+numpy>=1.24
+pillow>=10.0
+mss>=9.0
+pydirectinput>=1.0.4
