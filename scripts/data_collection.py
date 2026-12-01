@@ -1,233 +1,220 @@
-import cv2
-import pyautogui
-import mss
-import numpy as np
-import time
+"""Collect labeled encounter clips from the emulator.
+
+Each encounter is saved as a folder of FRAMES_PER_BATCH cropped frames:
+    data/<split>/<sparkle|normal>/<location>_<session>_<shiny|normal>_<n>/frame_000.png ...
+
+Run one session per location so the dataset covers many species and backgrounds:
+    python scripts/data_collection.py --location route19
+    python scripts/data_collection.py --location wellspring_cave --location-type cave --shiny 10 --normal 10
+    python scripts/data_collection.py --location route6 --split test     # held-out location
+
+--location-type (grass, water, cave; default grass) sets how an encounter is detected:
+the screen flashes white in grass and on water, but goes fully black in caves.
+
+--split auto (default) sends each encounter to train (80%) or val (20%) at random.
+--split test sends the whole session to data/test. Keep at least one location
+(and ideally species) out of training entirely so the test set measures whether
+the model generalizes to Pokemon it has never seen.
+
+Every saved clip is also appended to data/manifest.csv with its label, split,
+location, location type and time, so results can be broken down per location later.
+
+Shiny mode holds Right Shift while walking (your emulator's forced-shiny cheat key);
+normal mode walks without it.
+Stop any time with Esc (works while the emulator has focus), Ctrl+C in the terminal,
+or the mouse-corner failsafe. Keys are released on every kind of exit.
+"""
+import argparse
+import csv
 import os
-from PIL import Image
-import sys
 import signal
-import atexit
+import sys
+import time
+from datetime import datetime
+
+import cv2
+import numpy as np
 import pydirectinput as pdi
+from PIL import Image
 
-EMULATOR_WINDOW = {'top': 43, 'left': 630, 'width': 659, 'height': 494}
-ROI_SPARKLE = (299, 65, 357, 225)
-BRIGHTNESS_THRESHOLD = 255
-BASE_FOLDER_TRAIN = 'data/train/'
-BASE_FOLDER_VAL = 'data/val/'
-FRAMES_PER_BATCH = 60
-CAPTURE_FPS = 60
-TARGET_SHINY_BATCHES = 100
-TARGET_NORMAL_BATCHES = 100
+import common
 
-os.makedirs(BASE_FOLDER_TRAIN + 'sparkle', exist_ok=True)
-os.makedirs(BASE_FOLDER_TRAIN + 'normal', exist_ok=True)
-os.makedirs(BASE_FOLDER_VAL + 'sparkle', exist_ok=True)
-os.makedirs(BASE_FOLDER_VAL + 'normal', exist_ok=True)
+DATA_DIR = os.path.join(common.REPO_ROOT, 'data')
+MANIFEST_PATH = os.path.join(DATA_DIR, 'manifest.csv')
+VAL_FRACTION = 0.2
 
-shiny_batch_count = 0
-normal_batch_count = 0
-current_mode = 'shiny'
+
+def parse_args():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('--location', required=True,
+                   help='short tag for where you are collecting, e.g. route19 (no spaces)')
+    p.add_argument('--location-type', choices=common.LOCATION_TYPES, default='grass',
+                   help='grass/water: encounter flash is white; cave: the screen goes fully black')
+    p.add_argument('--intro-wait', type=float, default=common.BATTLE_INTRO_WAIT,
+                   help=f'seconds of battle intro text before pressing Run (default {common.BATTLE_INTRO_WAIT}); '
+                        'add ~1 s where weather text appears, e.g. Desert Resort')
+    p.add_argument('--capture-delay', type=float, default=common.CAPTURE_DELAY,
+                   help=f'seconds from the END of the encounter flash to the first captured frame '
+                        f'(default {common.CAPTURE_DELAY}); use flash_timeline.py to check it')
+    p.add_argument('--split', choices=['auto', 'train', 'val', 'test'], default='auto')
+    p.add_argument('--shiny', type=int, default=25, help='shiny encounters to collect (0 to skip)')
+    p.add_argument('--normal', type=int, default=25, help='normal encounters to collect (0 to skip)')
+    return p.parse_args()
+
+
+args = parse_args()
+location = args.location.strip().replace(' ', '_')
+session = datetime.now().strftime('%Y%m%d-%H%M%S')
+
+targets = {'shiny': args.shiny, 'normal': args.normal}
+counts = {'shiny': 0, 'normal': 0}
+modes = [m for m in ('shiny', 'normal') if targets[m] > 0]
+if not modes:
+    sys.exit("Nothing to collect: --shiny and --normal are both 0.")
+current_mode = modes[0]
 running = True
 shift_is_held = False
 
-sct = mss.mss()
 
-def release_all_keys():
-    keys_to_release = ['up', 'down', 'left', 'right', 'space', 'z', 'x', 
-                       'enter', 'shiftright', 'shift', 'shiftleft']
-    
-    print("\n Releasing all keys (3 attempts)...")
-    for attempt in range(3):
-        for key in keys_to_release:
-            try:
-                pdi.keyUp(key)
-            except:
-                pass
-        time.sleep(0.1)
-    
-    print("All keys released")
+def still_running():
+    return running
+
+
+def print_summary():
+    print(f"\n Summary ({location}, session {session}):")
+    print(f"Shiny batches: {counts['shiny']}/{targets['shiny']}")
+    print(f"Normal batches: {counts['normal']}/{targets['normal']}")
+    print(f"Total: {counts['shiny'] + counts['normal']}")
+
 
 def cleanup_and_exit(signum=None, frame=None):
-    global running, sct, shift_is_held
+    global running, shift_is_held
     running = False
     print("\n\n=== STOPPING SCRIPT ===")
-    release_all_keys()
+    common.release_all_keys()
     shift_is_held = False
-    try:
-        sct.close()
-    except:
-        pass
-    print(f"\n Summary:")
-    print(f"Shiny batches: {shiny_batch_count}/{TARGET_SHINY_BATCHES}")
-    print(f"Normal batches: {normal_batch_count}/{TARGET_NORMAL_BATCHES}")
-    print(f"Total: {shiny_batch_count + normal_batch_count}")
+    print_summary()
     sys.exit(0)
+
 
 signal.signal(signal.SIGINT, cleanup_and_exit)
 signal.signal(signal.SIGTERM, cleanup_and_exit)
-atexit.register(release_all_keys)
+common.install_panic_key(on_panic=print_summary)  # Esc = emergency stop
 
-def capture_screen():
-    screenshot = sct.grab(EMULATOR_WINDOW)
-    img = np.array(screenshot)
-    return cv2.cvtColor(img, cv2.COLOR_BGRA2BGR)
 
-def is_white_fade(frame):
-    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-    avg_brightness = np.mean(gray)
-    return avg_brightness == BRIGHTNESS_THRESHOLD
+def pick_split():
+    if args.split != 'auto':
+        return args.split
+    return 'val' if np.random.rand() < VAL_FRACTION else 'train'
 
-def is_sustained_white():
-    white_count = 0
-    required_frames = 4
-    
-    for _ in range(required_frames):
-        frame = capture_screen()
-        if is_white_fade(frame):
-            white_count += 1
-        else:
-            return False
-    
-    return white_count >= required_frames
+
+def append_manifest(row):
+    os.makedirs(DATA_DIR, exist_ok=True)
+    fieldnames = list(row)
+    if os.path.exists(MANIFEST_PATH):
+        with open(MANIFEST_PATH, newline='') as f:
+            reader = csv.DictReader(f)
+            old_fields, old_rows = reader.fieldnames or [], list(reader)
+        if old_fields != fieldnames:
+            # Manifest from an older version of this script: rewrite it with the new columns
+            # (blank where the old rows have no value) so every row lines up.
+            fieldnames = old_fields + [c for c in fieldnames if c not in old_fields]
+            with open(MANIFEST_PATH, 'w', newline='') as f:
+                writer = csv.DictWriter(f, fieldnames=fieldnames, restval='')
+                writer.writeheader()
+                writer.writerows(old_rows)
+        with open(MANIFEST_PATH, 'a', newline='') as f:
+            csv.DictWriter(f, fieldnames=fieldnames, restval='').writerow(row)
+    else:
+        with open(MANIFEST_PATH, 'w', newline='') as f:
+            writer = csv.DictWriter(f, fieldnames=fieldnames)
+            writer.writeheader()
+            writer.writerow(row)
+
 
 def save_batch(frames, is_shiny):
-    global shiny_batch_count, normal_batch_count
-    
-    folder = (BASE_FOLDER_TRAIN if np.random.rand() < 0.8 else BASE_FOLDER_VAL)
-    folder += 'sparkle' if is_shiny else 'normal'
-    
-    batch_num = shiny_batch_count if is_shiny else normal_batch_count
-    batch_folder = os.path.join(folder, f'batch_{batch_num:05d}')
+    label = 'sparkle' if is_shiny else 'normal'
+    split = pick_split()
+    mode = 'shiny' if is_shiny else 'normal'
+    # Unique name per session, so collecting at a new location never overwrites old clips.
+    batch_name = f'{location}_{session}_{mode}_{counts[mode]:03d}'
+    batch_folder = os.path.join(DATA_DIR, split, label, batch_name)
     os.makedirs(batch_folder, exist_ok=True)
-    
+
     for i, frame in enumerate(frames):
-        crop = frame[ROI_SPARKLE[1]:ROI_SPARKLE[1]+ROI_SPARKLE[3], 
-                     ROI_SPARKLE[0]:ROI_SPARKLE[0]+ROI_SPARKLE[2]]
+        crop = common.crop_roi(frame)
         img = Image.fromarray(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB))
         img.save(os.path.join(batch_folder, f'frame_{i:03d}.png'))
-    
-    if is_shiny:
-        shiny_batch_count += 1
-    else:
-        normal_batch_count += 1
 
-def move_in_grass():
+    append_manifest({
+        'batch': batch_name, 'label': label, 'split': split,
+        'location': location, 'location_type': args.location_type, 'session': session,
+        'capture_delay': args.capture_delay,
+        'saved_at': datetime.now().isoformat(timespec='seconds'),
+    })
+    counts[mode] += 1
+    return split
+
+
+def set_shift(hold):
     global shift_is_held
-    if not running:
-        return
-
-    if current_mode == 'shiny' and not shift_is_held:
+    if hold and not shift_is_held:
         pdi.keyDown('shiftright')
         shift_is_held = True
         time.sleep(0.1)
-    elif current_mode == 'normal' and shift_is_held:
+    elif not hold and shift_is_held:
         pdi.keyUp('shiftright')
         shift_is_held = False
         time.sleep(0.1)
-    
-    directions = ['left', 'right']
-    direction = np.random.choice(directions) 
-    pdi.keyDown(direction)
-    pdi.keyDown('z')
-    
-    sleep_time = 0.5 + np.random.uniform(-0.2, 0.2)
-    end_time = time.time() + sleep_time
-    while time.time() < end_time and running:
-        time.sleep(0.05)
-    
-    pdi.keyUp(direction)
 
-def flee_battle():
-    if not running:
-        return
-    time.sleep(11)
-    pdi.press('down')
-    pdi.press('down')
-    pdi.press('right')
-    pdi.press('x')
-    time.sleep(3)
 
 def switch_mode():
     global current_mode, shift_is_held
-    
     print("SWITCHING MODE")
-    
-    release_all_keys()
+    common.release_all_keys()
     shift_is_held = False
     time.sleep(0.5)
-    
-    if current_mode == 'shiny':
-        current_mode = 'normal'
-        print("Switched to: NORMAL MODE")
-    else:
-        current_mode = 'shiny'
-        print("Switched to: SHINY MODE")
-    
+    current_mode = 'normal'
+    print("Switched to: NORMAL MODE")
     for i in range(5, 0, -1):
         print(f"Resuming in {i}...")
         time.sleep(1)
-    
     print("\n Resuming now\n")
 
-print("Starting in 3 seconds...")
-time.sleep(3)
 
-pdi.click(x=EMULATOR_WINDOW['left'] + 50, y=EMULATOR_WINDOW['top'] + 50)
-time.sleep(0.5)
+print(f"Collecting at '{location}' ({args.location_type}, split: {args.split}). Starting in 3 seconds...")
+time.sleep(3)
+common.focus_emulator()
 
 try:
     while running:
-        if current_mode == 'shiny' and shiny_batch_count >= TARGET_SHINY_BATCHES:
-            switch_mode()
-            continue
-        
-        if current_mode == 'normal' and normal_batch_count >= TARGET_NORMAL_BATCHES:
+        if counts[current_mode] >= targets[current_mode]:
+            if current_mode == 'shiny' and targets['normal'] > 0:
+                switch_mode()
+                continue
             print("\n All batches collected")
             break
-        
-        move_in_grass()
-        
+
+        set_shift(current_mode == 'shiny')
+        common.walk_step(still_running)
         if not running:
             break
-        
-        frame = capture_screen()
-        if is_white_fade(frame):
-            if is_sustained_white():
-                pdi.keyUp('z')
-                
-                is_shiny = (current_mode == 'shiny')
-                mode_str = "SHINY" if is_shiny else "NORMAL"
-                current_count = shiny_batch_count if is_shiny else normal_batch_count
-                target_count = TARGET_SHINY_BATCHES if is_shiny else TARGET_NORMAL_BATCHES
-                
-                print(f"\n[{mode_str} {current_count}/{target_count}] Encounter detected")
-                
-                print("Waiting for encounter to start...")
-                time.sleep(2.4) 
-                
-                print(f"Capturing {FRAMES_PER_BATCH} frames...")
-                frames = []
-                frame_delay = 1.0 / CAPTURE_FPS
-                
-                for i in range(FRAMES_PER_BATCH):
-                    if not running:
-                        break
-                    
-                    frame = capture_screen()
-                    frames.append(frame)
-                    time.sleep(frame_delay)
-                    
-                    if (i + 1) % 10 == 0:
-                        print(f"Captured {i + 1}/{FRAMES_PER_BATCH} frames...")
-                
-                if running and len(frames) == FRAMES_PER_BATCH:
-                    save_batch(frames, is_shiny)
-                    new_count = shiny_batch_count if is_shiny else normal_batch_count
-                    print(f"Saved {mode_str} batch {new_count - 1} ({len(frames)} frames)")
-                    flee_battle()
-                else:
-                    print(f"Incomplete batch, skipping...")
+
+        if common.encounter_started(args.location_type):
+            pdi.keyUp('z')
+            is_shiny = current_mode == 'shiny'
+            mode_str = current_mode.upper()
+            print(f"\n[{mode_str} {counts[current_mode]}/{targets[current_mode]}] Encounter detected")
+            print(f"Capturing {common.FRAMES_PER_BATCH} frames...")
+            frames = common.capture_encounter_frames(args.location_type, still_running,
+                                                     capture_delay=args.capture_delay)
+
+            if running and len(frames) == common.FRAMES_PER_BATCH:
+                split = save_batch(frames, is_shiny)
+                print(f"Saved {mode_str} batch {counts[current_mode] - 1} to {split}")
+                common.flee_battle(args.intro_wait)
+            else:
+                print("Incomplete batch, skipping...")
 
 except Exception as e:
     print(f"\nError occurred: {e}")
@@ -235,5 +222,3 @@ except Exception as e:
     traceback.print_exc()
 finally:
     cleanup_and_exit()
-
-print("\n Collection complete!")

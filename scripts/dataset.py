@@ -4,6 +4,18 @@ from torch.utils.data import Dataset
 from PIL import Image
 import torchvision.transforms as transforms
 
+
+def build_transform():
+    """Preprocessing used for training AND live inference (hunt.py). Keep them identical."""
+    return transforms.Compose([
+        transforms.ToTensor(),
+        transforms.Normalize(
+            mean=[0.485, 0.456, 0.406],
+            std=[0.229, 0.224, 0.225]
+        )
+    ])
+
+
 class ShinyDataset(Dataset):
     def __init__(self, root_dir, transform=None):
 
